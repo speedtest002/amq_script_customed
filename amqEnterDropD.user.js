@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMQ Enter DropD
 // @namespace    http://tampermonkey.net/
-// @version      1.19
-// @description  Press Enter or Tab in the quiz or AMQdle answer input to send the first matching suggestion, or the highlighted dropdown item. Tab never moves focus out of the input. The dot shows whether the last server-confirmed quiz answer is a known anime title; hover it to see the answers sent this song with their server answer times. Toggle with [ALT+Q].
+// @version      1.22
+// @description  Press Enter or Tab in the quiz or AMQdle answer input to send the first matching suggestion, or the highlighted dropdown item. Tab never moves focus out of the input. The dot shows whether the last server-confirmed quiz answer is a known anime title; hover it to see the answers sent this song with their server answer times. Toggle with [ALT+Q]. Also makes the answer dropdown update instantly while typing and keeps it open after picking a suggestion.
 // @author       Einlar https://github.com/Einlar/AMQScripts/raw/main/amqEnterDropD.user.js
 // @match        https://animemusicquiz.com/*
 // @match        https://*.animemusicquiz.com/*
@@ -18,6 +18,10 @@
  * - Tab submits like Enter and never moves focus out of the answer input.
  * - Toggle dot button with an answer history popover (quiz only).
  * - Apostrophe-aware suggestion matching that mirrors the native dropdown.
+ * - Instant dropdown: replaces the client's timer-based search with one
+ *   synchronous lookup in a presorted list, and removes the open/close animation.
+ * - Keeps the quiz dropdown open after a suggestion is picked (this used to be
+ *   the separate AMQ Keep Dropdown Open script).
  */
 
 (() => {
@@ -99,28 +103,194 @@
     return isValidAnime(answer);
   };
 
+  // Titles in the order the native dropdown shows them (shortest first). The
+  // client replaces the list array on every update, so stale entries expire.
+  const titleIndexes = new WeakMap();
+
+  const getTitleIndex = (list) => {
+    let index = titleIndexes.get(list);
+    if (!index) {
+      const titles = [...list].sort(
+        (a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0)
+      );
+      index = {
+        titles,
+        withoutApostrophes: titles.map((title) =>
+          title.includes("'") ? title.replace(/'/g, "") : null
+        ),
+      };
+      titleIndexes.set(list, index);
+    }
+    return index;
+  };
+
+  // Mirrors the native matching: keep the raw whitespace (a trailing space
+  // asks for longer titles), trim only the generated pattern, and ignore only
+  // straight apostrophes in titles.
+  const searchTitles = (list, search, limit) => {
+    const regex = new RegExp(createAnimeSearchRegexQuery(search).trim(), "i");
+    const { titles, withoutApostrophes } = getTitleIndex(list);
+    const matches = [];
+
+    // Already sorted, so the first matches are the final results.
+    for (let i = 0; i < titles.length && matches.length < limit; i++) {
+      if (
+        regex.test(titles[i]) ||
+        (withoutApostrophes[i] !== null && regex.test(withoutApostrophes[i]))
+      ) {
+        matches.push(titles[i]);
+      }
+    }
+
+    return matches;
+  };
+
   const getSuggestions = (search) => {
     if (!search.trim()) return "";
+    return searchTitles(getAnimeList(), search, 1)[0] || "";
+  };
 
-    // Mirror the native dropdown: keep the raw whitespace, trim the
-    // generated pattern, and only ignore straight apostrophes in titles.
-    const regex = new RegExp(createAnimeSearchRegexQuery(search).trim(), "i");
+  // The tag/genre filters and the report box share the same class but have
+  // their own data and sorting, so only the anime answer inputs are changed.
+  const isAnswerDropdown = (instance) => {
+    const controller = getAutoCompleteController();
+    if (!controller) return false;
+    if (Array.isArray(controller.awesomepleteInstances)) {
+      return controller.awesomepleteInstances.includes(instance);
+    }
+    return controller.awesomepleteInstance === instance;
+  };
 
-    const filteredList = getAnimeList().filter((anime) => {
-      if (regex.test(anime)) return true;
+  const evaluateInstantly = (instance) => {
+    const { input, ul } = instance;
+    const search = input.value;
+    const matches =
+      search.length >= Math.max(instance.minChars, 1)
+        ? searchTitles(instance._list, search, instance.maxItems)
+        : [];
+    const suggestions = matches.map((title) => new Suggestion(title));
 
-      if (anime.includes("'")) {
-        return regex.test(anime.replace(/'/g, ""));
-      }
+    // Build every row first, then swap them in one go to avoid flicker.
+    const rows = document.createDocumentFragment();
+    if (suggestions.length > 0) {
+      const query = createAnimeSearchRegexQuery(search);
+      suggestions.forEach((suggestion, i) => {
+        rows.appendChild(instance.item(suggestion, query, i));
+      });
+    }
 
+    // Cancel any native search and leave no state it could narrow down from.
+    instance.searchId++;
+    instance.currentQuery = "";
+    instance.currentSubList = null;
+    $("#qpAnswerInputLoadingContainer").addClass("hide");
+
+    instance.index = -1;
+    instance.suggestions = suggestions;
+    // The scrollbar elements also live in the list and must stay last.
+    for (const child of [...ul.children]) {
+      if (child.nodeName === "LI") child.remove();
+    }
+    ul.insertBefore(rows, ul.firstChild);
+
+    if (suggestions.length > 0) {
+      instance.open();
+      instance.status.textContent = `${suggestions.length} results found`;
+    } else {
+      instance.close({ reason: "nomatches" });
+      instance.status.textContent = "No results found";
+    }
+  };
+
+  // The client lets a space match symbols such as ★, ☆ and ♥ but misses ♡.
+  // Its rule table is shared, so matching and highlighting both pick this up.
+  const addMissingSearchSymbols = () => {
+    if (typeof ANIME_REGEX_REPLACE_RULES === "undefined") return;
+    const spaceRule = ANIME_REGEX_REPLACE_RULES.find(
+      (rule) => rule.input === " "
+    );
+    if (spaceRule && !spaceRule.replace.includes("♡")) {
+      spaceRule.replace = spaceRule.replace.replace("♥", "♥♡");
+    }
+  };
+
+  const patchDropdownSpeed = () => {
+    if (
+      typeof AmqAwesomeplete !== "function" ||
+      typeof AmqAwesomeplete.prototype?.evaluate !== "function" ||
+      typeof Suggestion !== "function" ||
+      typeof createAnimeSearchRegexQuery !== "function"
+    ) {
       return false;
-    });
+    }
 
-    filteredList.sort((a, b) => {
-      return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
-    });
+    addMissingSearchSymbols();
 
-    return filteredList[0] || "";
+    const prototype = AmqAwesomeplete.prototype;
+    if (prototype.__enterDropDInstant) return true;
+    Object.defineProperty(prototype, "__enterDropDInstant", { value: true });
+
+    const nativeEvaluate = prototype.evaluate;
+    prototype.evaluate = function () {
+      if (isAnswerDropdown(this)) {
+        try {
+          evaluateInstantly(this);
+          return;
+        } catch (error) {
+          console.error("[EnterDropD] Using the native search instead", error);
+        }
+      }
+      return nativeEvaluate.apply(this, arguments);
+    };
+
+    // The first-character index takes long to build and only the native
+    // search reads it, so build it when something actually asks for it.
+    const nativeBuildLetterLists = AmqAwesomeplete.buildLetterLists;
+    if (typeof nativeBuildLetterLists === "function") {
+      AmqAwesomeplete.buildLetterLists = function (list, dataFunction) {
+        if (dataFunction) {
+          return nativeBuildLetterLists.apply(this, arguments);
+        }
+
+        setTimeout(() => getTitleIndex(list), 0);
+
+        let letterLists = null;
+        const load = () =>
+          (letterLists ??= nativeBuildLetterLists.call(this, list));
+        return new Proxy(
+          {},
+          {
+            get: (_, key) => load()[key],
+            has: (_, key) => key in load(),
+          }
+        );
+      };
+    }
+
+    // Awesomplete binds evaluate when an instance is created, so dropdowns
+    // that already exist need their input handler swapped.
+    const controller = getAutoCompleteController();
+    const existing =
+      controller?.awesomepleteInstances || [controller?.awesomepleteInstance];
+    for (const instance of existing) {
+      const events = instance?._events?.input;
+      if (!events?.input) continue;
+      instance.input.removeEventListener("input", events.input);
+      events.input = instance.evaluate.bind(instance);
+      instance.input.addEventListener("input", events.input);
+    }
+
+    const style = document.createElement("style");
+    style.id = "enterdropd-instant-style";
+    style.textContent = `
+      #qpAnswerInputContainer .awesomplete > ul,
+      #apAnswerInput .awesomplete > ul {
+        transition: none;
+      }
+    `;
+    document.head.appendChild(style);
+
+    return true;
   };
 
   // Shared Enter/Tab/click handling for the quiz and AMQdle answer inputs.
@@ -464,6 +634,83 @@
 
     updateButtonColor();
   };
+
+  const isQuizDropdown = (instance) => instance?.input?.id === "qpAnswerInput";
+
+  const patchKeepOpen = () => {
+    const prototype =
+      typeof AmqAwesomeplete === "function" ? AmqAwesomeplete.prototype : null;
+    if (
+      typeof prototype?.close !== "function" ||
+      typeof prototype.select !== "function"
+    ) {
+      return false;
+    }
+
+    // Same flag as the old AMQ Keep Dropdown Open script, so whichever loads
+    // first patches and the other one does nothing.
+    const flag = "__amqKeepDropDOpenPatched";
+    if (prototype[flag]) return true;
+    Object.defineProperty(prototype, flag, { value: true, configurable: true });
+
+    const nativeClose = prototype.close;
+    const nativeSelect = prototype.select;
+
+    prototype.close = function (reason) {
+      // Awesomplete closes itself right after a suggestion is picked. Every
+      // other dropdown (settings, report, AMQdle...) must still close.
+      if (reason?.reason === "select" && isQuizDropdown(this)) return;
+
+      const result = nativeClose.apply(this, arguments);
+
+      // Cancel a native search that is still running, otherwise it reopens
+      // the dropdown when it finishes.
+      if (typeof this.searchId === "number") {
+        this.searchId++;
+        $("#qpAnswerInputLoadingContainer").addClass("hide");
+      }
+
+      return result;
+    };
+
+    prototype.select = function () {
+      const wasOpened = this.isOpened;
+      const result = nativeSelect.apply(this, arguments);
+
+      // Safety net: reopen if another handler closed it during selection.
+      if (wasOpened && isQuizDropdown(this)) {
+        setTimeout(() => {
+          const { input, ul } = this;
+          // The controller may have replaced this instance in the meantime.
+          if (this.isOpened || input.disabled || !ul.isConnected) return;
+
+          if (ul.querySelector("li")) {
+            this.open();
+          } else {
+            this.evaluate();
+          }
+        }, 0);
+      }
+
+      return result;
+    };
+
+    return true;
+  };
+
+  // Patch before the client builds its dropdowns, without waiting for the
+  // loading screen.
+  const patchDropdowns = () => {
+    const keepOpenReady = patchKeepOpen();
+    const speedReady = patchDropdownSpeed();
+    return keepOpenReady && speedReady;
+  };
+
+  if (!patchDropdowns()) {
+    const patchInterval = setInterval(() => {
+      if (patchDropdowns()) clearInterval(patchInterval);
+    }, 250);
+  }
 
   const loadInterval = setInterval(() => {
     if (!$("#loadingScreen").hasClass("hidden")) return;
