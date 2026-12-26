@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Hide Chat
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.3
 // @description  Toggle hide non-team messages in AMQ
 // @author       peashooter and Github Copilot
 // @match        https://animemusicquiz.com/*
@@ -99,7 +99,18 @@ const createToggleSwitch = () => {
 
 const setup = () => {
     const originalChatMessage = GameChat.prototype.chatMessage;
-    
+
+    // chatMessage adds nothing for blocked players, so only hide an element that is really new
+    const showChatMessage = (chat, message) => {
+        const container = document.getElementById("gcMessageContainer");
+        const previousLast = container?.lastElementChild;
+        originalChatMessage.call(chat, message);
+        const newLast = container?.lastElementChild;
+        if (!message.teamMessage && hideNonTeamMessages && newLast && newLast !== previousLast) {
+            applyHideEffect($(newLast));
+        }
+    };
+
     const originalOpenView = GameChat.prototype.openView;
     GameChat.prototype.openView = function() {
         originalOpenView.call(this);
@@ -109,15 +120,7 @@ const setup = () => {
             this._newMessageListner = new Listener(
                 "Game Chat Message",
                 function (payload) {
-                    if (!payload.teamMessage && hideNonTeamMessages) {
-                        originalChatMessage.call(this, payload);
-                        const $lastMessage = $("#gcMessageContainer li:last-child");
-                        if ($lastMessage.length) {
-                            applyHideEffect($lastMessage);
-                        }
-                    } else {
-                        originalChatMessage.call(this, payload);
-                    }
+                    showChatMessage(this, payload);
                 }.bind(this)
             );
             this._newMessageListner.bindListener();
@@ -129,15 +132,7 @@ const setup = () => {
                 "game chat update",
                 function (payload) {
                     payload.messages.forEach((message) => {
-                        if (!message.teamMessage && hideNonTeamMessages) {
-                            originalChatMessage.call(this, message);
-                            const $lastMessage = $("#gcMessageContainer li:last-child");
-                            if ($lastMessage.length) {
-                                applyHideEffect($lastMessage);
-                            }
-                        } else {
-                            originalChatMessage.call(this, message);
-                        }
+                        showChatMessage(this, message);
                     });
                     if (payload.bubles.length && !options.disableEmojis) {
                         this.emoteBubler.newBubbleEventList(payload.bubles);
