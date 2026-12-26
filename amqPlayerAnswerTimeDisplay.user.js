@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Player Answer Time Display - Speed edition
 // @namespace    http://tampermonkey.net/
-// @version      2.2.1
+// @version      2.2.2
 // @description  Makes you able to see how quickly people answered
 // @author       peashooter
 // @match        https://animemusicquiz.com/*
@@ -22,6 +22,20 @@ if (typeof Listener === "undefined") return
 let playerAnswerTimes = {}
 let ignoredPlayerIds = []
 let songGuessTime = 20 // default is 20s
+
+// Changes the text in the answer box only. The client reads avatarSlot.answer back for the
+// song history, so the stored value must stay the player's real answer.
+const showInAnswerBox = (player, text) => {
+    const slot = player.avatarSlot
+    const answer = slot.answer
+    slot.answer = text
+    slot._answer = answer
+}
+
+const showAnswerWithTime = (player, ms) => {
+    const answer = player.answer
+    showInAnswerBox(player, answer == null ? ms + "ms" : (answer || "...") + " (" + ms + "ms)")
+}
 
 const ignorePlayersRegular = (players) => {
     ignoredPlayerIds = []
@@ -84,7 +98,7 @@ new Listener("player answered", (data) => {
             if (ignoredPlayerIds.includes(id)) continue
             const player = quiz.players?.[id]
             if (player) {
-                player.avatarSlot.answer = playerAnswerTimes[id] + "ms"
+                showInAnswerBox(player, playerAnswerTimes[id] + "ms")
             }
         }
     }
@@ -122,7 +136,8 @@ new Listener("play next song", (data) => {
             .filter(p => p.answerTimeing != null && p.answerTimeing === songGuessTime)
             .forEach(player => {
                 const qp = quiz.players[player.gamePlayerId]
-                if (qp) qp.avatarSlot.answer = qp.answer.replace(/\s*\(\d+ms\)$/, '')
+                // Re-setting the real answer removes the time from the box
+                if (qp && qp.answer != null) qp.avatarSlot.answer = qp.answer
             })
 
         let rank = 0
@@ -138,8 +153,7 @@ new Listener("play next song", (data) => {
 
             qp.avatarSlot.setResultAnswerNumber(rank, player.correct)
 
-            const serverMs = Math.floor(time * 1000)
-            qp.avatarSlot.answer = qp.answer.replace(/\s*\(\d+ms\)$/, '') + " (" + serverMs + "ms)"
+            showAnswerWithTime(qp, Math.floor(time * 1000))
         })
 
         playerAnswerTimes = {}
@@ -165,8 +179,9 @@ new Listener("play next song", (data) => {
             const qp = quiz.players[answer.gamePlayerId]
             if (!qp) return
             const time = playerAnswerTimes[answer.gamePlayerId]
-            const text = answer.answer + (time !== undefined ? " (" + time + "ms)" : "")
-            qp.avatarSlot.answer = text
+            // Same setter as the client, so boss mode and the team answer style get updated
+            qp.answer = answer.answer
+            if (time !== undefined) showAnswerWithTime(qp, time)
             qp.unknownAnswerNumber = playerRanks[answer.gamePlayerId]
             qp.toggleTeamAnswerSharing(false)
         })
