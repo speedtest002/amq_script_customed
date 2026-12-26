@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         amq song history (with Firebase)
 // @namespace    http://tampermonkey.net/
-// @version      2.7
+// @version      2.8
 // @description  Display Song history in the song info box, including the guess rate and time since last time the song played. Synced with Firebase.
 // @author       Minigamer42 (modified by peashooter)
 // @match        https://animemusicquiz.com/*
@@ -131,6 +131,23 @@ popoverStyles.textContent = `
         border-top: 1px solid #555;
         text-align: left;
         overflow-wrap: anywhere;
+    }
+    .shLibraryHistoryBtn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        width: 20px;
+        height: 20px;
+        margin-right: 5px;
+        font-size: 12px;
+        border: 1px solid white;
+        border-radius: 50%;
+        opacity: 0.6;
+        cursor: pointer;
+    }
+    .shLibraryHistoryBtn:hover {
+        opacity: 1;
     }
     .shDbLog-success {
         color: #7ddc82;
@@ -570,6 +587,7 @@ async function shCheckOldSongs() {
 // ============ HISTORY TAB ============
 let shHistorySong = null;   // annSongId, or null for all songs
 let shHistoryRows = [];     // [key, play], newest first
+let shHistoryTotals = null; // record of the shown song
 
 // The song names come from the library of the game itself. Loads it once per page.
 let shLibraryPromise = null;
@@ -611,7 +629,12 @@ async function shLoadHistory(more = false) {
     }
     $('#shHistoryStatus').text('Loading...');
     try {
-        const [plays] = await Promise.all([shRest(shPath('plays'), { query }), shLoadLibrary()]);
+        const [plays, record] = await Promise.all([
+            shRest(shPath('plays'), { query }),
+            shHistorySong === null ? null : shRest(shPath(`songs/${shHistorySong}`)),
+            shLoadLibrary()
+        ]);
+        shHistoryTotals = shMergeRecords(record, []);
         const shown = new Set(shHistoryRows.map(([key]) => key));
         const rows = Object.entries(plays || {}).filter(([key, play]) => play && !shown.has(key)).sort((a, b) => (a[0] < b[0] ? 1 : -1));
         shHistoryRows.push(...rows.slice(0, SH_PAGE_SIZE));
@@ -622,12 +645,29 @@ async function shLoadHistory(more = false) {
     }
 }
 
+// Can be more than the listed plays, versions before 2.7 only kept the last five
+function shTotalsText({ count, correctCount, spectatorCount, lastPlayed }) {
+    const playedCount = count - spectatorCount;
+    const parts = [`Played ${count} time${count === 1 ? '' : 's'} (${spectatorCount} in spec)`];
+    if (playedCount > 0) parts.push(`Answer rate ${correctCount}/${playedCount} (${(correctCount / playedCount * 100).toFixed(2)}%)`);
+    parts.push(`Last played ${formatDate(lastPlayed)}`);
+    return parts.join(' | ');
+}
+
+function shEmptyHistoryText() {
+    if (shHistorySong === null) return 'No plays saved yet. Every song you play from now on is listed here.';
+    const text = shHistoryTotals.count ? 'None of your answers to this song are saved.' : 'No plays of this song yet.';
+    return shHasOldSongs ? `${text} Your old history is not upgraded yet, see step 6 in the Database tab.` : text;
+}
+
 function shRenderHistory(hasMore) {
     const song = shHistorySong !== null && shSongInfo(shHistorySong);
     $('#shHistoryTitle').text(shHistorySong === null ? 'All songs' : song ? `${song.name} - ${song.artist} (${song.anime})` : `Song #${shHistorySong}`);
     $('#shHistoryAllBtn').toggle(shHistorySong !== null);
     $('#shHistoryMoreBtn').toggle(hasMore);
-    $('#shHistoryStatus').text(shHistoryRows.length ? '' : 'No plays saved yet. Every song you play from now on is listed here.');
+    const showTotals = shHistorySong !== null && shHistoryTotals.count > 0;
+    $('#shHistoryTotals').text(showTotals ? shTotalsText(shHistoryTotals) : '');
+    $('#shHistoryStatus').text(shHistoryRows.length ? '' : shEmptyHistoryText());
     $('#shHistoryTable').toggle(shHistoryRows.length > 0);
     $('#shHistoryTable tbody').empty().append(shHistoryRows.map(([key, play]) => {
         const $song = $('<td>');
@@ -641,7 +681,7 @@ function shRenderHistory(hasMore) {
             if (info) $('<div class="shDbHint">').text(`${info.artist} - ${info.anime}`).appendTo($song);
         }
         return $('<tr>').append(
-            $('<td>').text(new Date(parseInt(key)).toLocaleString()),
+            $('<td>').text(formatDate(parseInt(key))),
             $song.toggle(shHistorySong === null),
             $('<td>').addClass(play.c ? 'lastfive-correct' : 'lastfive-incorrect').text(play.a || 'N/A'),
             $('<td>').text(play.v || '-'),
@@ -663,6 +703,32 @@ async function shShowHistory(annSongId) {
     $('#shDbModal').modal('show');
     while (shBusy) await shWait(100);
     return shRun(() => shLoadHistory());
+}
+
+// Adds a history button in front of the "+" of every song in the library. The other song entries
+// of the game (New Songs, Recent Wrong, quiz creator) extend this class and get it as well.
+function shAddLibraryButtons() {
+    if (typeof LibrarySongEntry !== 'function') return;
+    const originalSetup = LibrarySongEntry.prototype.setup;
+    LibrarySongEntry.prototype.setup = function (...args) {
+        const result = originalSetup.apply(this, args);
+        try {
+            const { annSongId } = this.annSongEntry;
+            // The game runs setup again on the same row, or on a copy of its HTML without the click handler
+            this.$body.find('.shLibraryHistoryBtn').remove();
+            if (shSavedUrl()) {
+                $('<div class="shLibraryHistoryBtn" title="Show my history of this song"><i class="fa fa-history" aria-hidden="true"></i></div>')
+                    .on('click dblclick', event => {
+                        event.stopPropagation(); // the row itself opens on click
+                        if (event.type === 'click') shShowHistory(annSongId);
+                    })
+                    .prependTo(this.$body.find('.elSongEntryAddCustomListContianer'));
+            }
+        } catch (error) {
+            console.warn('[SongHistory] No history button in the library:', shErrorText(error));
+        }
+        return result;
+    };
 }
 
 // ============ SETUP WINDOW (gear menu -> Song History Database) ============
@@ -969,6 +1035,7 @@ function shBuildModal() {
                                     <button id="shHistoryAllBtn" class="btn btn-default">All songs</button>
                                     <button id="shHistoryRefreshBtn" class="btn btn-default">Refresh</button>
                                 </div>
+                                <div id="shHistoryTotals"></div>
                                 <div id="shHistoryStatus"></div>
                                 <table id="shHistoryTable" class="table">
                                     <thead><tr><th style="width: 20%">Time</th><th id="shHistorySongHead">Song</th><th>Answer</th><th style="width: 10%">Speed</th><th style="width: 17%">Mode</th></tr></thead>
@@ -1075,6 +1142,7 @@ const shConnectedUrl = shNormalizeUrl(FIREBASE_DATABASE_URL);
 let shConnectedKey = localStorage.getItem(SH_SECRET_KEY);
 
 if (window.quiz) {
+    shAddLibraryButtons();
     const loadInterval = setInterval(() => {
         if (!$('#loadingScreen').hasClass('hidden')) return;
         clearInterval(loadInterval);
@@ -1125,6 +1193,18 @@ function shGetFiles(videoTargetMap) {
     return [...new Set([files?.[720], files?.[480]]
         .filter(file => typeof file === 'string' && file.endsWith('.webm'))
         .map(file => file.split('/').pop().slice(0, 6)))];
+}
+
+function formatDate(timestamp) {
+    if (!timestamp) return 'N/A';
+    const date = new Date(timestamp);
+    const day = String(date.getDate()).padStart(2, '0');
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const year = date.getFullYear();
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    const seconds = String(date.getSeconds()).padStart(2, '0');
+    return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
 }
 
 function normalizeLastFive(rawLastFive) {
@@ -1220,18 +1300,6 @@ function setup(database) {
             }
         }
         return time;
-    }
-
-    function formatDate(timestamp) {
-        if (!timestamp) return 'N/A';
-        const date = new Date(timestamp);
-        const day = String(date.getDate()).padStart(2, '0');
-        const month = String(date.getMonth() + 1).padStart(2, '0');
-        const year = date.getFullYear();
-        const hours = String(date.getHours()).padStart(2, '0');
-        const minutes = String(date.getMinutes()).padStart(2, '0');
-        const seconds = String(date.getSeconds()).padStart(2, '0');
-        return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
     }
 
     function renderLastFive(lastFive = []) {
@@ -1466,6 +1534,7 @@ function setup(database) {
         link: "https://github.com/speedtest002/amq_script_customed/raw/refs/heads/main/amq%20song%20history%20(with%20Firebase).user.js",
         description: `<p>-- Firebase Cloud Mode (v${version}) --<p>
     <p>Display the number of times a song played before and your guess rate on it in the song info window.</p>
+    <p>In the library, the clock button next to the "+" of a song shows all your plays of it.</p>
     <p>Uses per-song queries for minimal bandwidth.</p>
     <p>Setup and display options: gear menu -> Song History Database.</p>
     <p><a href="https://github.com/speedtest002/amq_script_customed/raw/refs/heads/main/amq%20song%20history%20(with%20Firebase).user.js" target="_blank">Click this link</a> to update it.</p>`
