@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         AMQ Video Host Switch
-// @version      0.1
+// @version      0.2
 // @description  fast change host
 // @author       peashooter +
 // @match        https://animemusicquiz.com/*
@@ -15,10 +15,12 @@
 let hostChosenByHand = readChosenHost();
 let gamesOwnHostChoice = null;
 
-$(boot);
+$(() => boot(0));
 
 function boot(timesChecked) {
-	if (timesChecked >= 60) {
+	// Pages without the game never get this object, so stop there after 30 seconds.
+	// In the game keep waiting: the host rows only appear after login, which can be queued.
+	if (!window.videoConnectionStatus && timesChecked >= 60) {
 		return;
 	}
 
