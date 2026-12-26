@@ -17,7 +17,7 @@ Những thay đổi so với bản gốc:
 - Giữ nguyên ngữ nghĩa khoảng trắng của dropdown gốc: gõ ` r2` chỉ khớp title có khoảng trắng/ký tự đặc biệt ngay trước `R2` (ví dụ `Code Geass: Hangyaku no Lelouch R2`), không lấy `number24`; gõ `Paripi Koumei` + 1 dấu cách ở cuối sẽ gợi ý title dài hơn như `Paripi Koumei: Road to Summer Sonia`
 
 ## [Keep Dropdown Open](https://github.com/speedtest002/amq_script_customed/blob/main/amqKeepDropDOpen.user.js)
-Đã gộp vào [Enter DropD](https://github.com/speedtest002/amq_script_customed/blob/main/amqEnterDropD.user.js) từ bản 1.21. Chỉ cần cài script này nếu không dùng Enter DropD; lỡ cài cả hai thì cũng không xung đột
+Đã gộp vào [Enter DropD](https://github.com/speedtest002/amq_script_customed/blob/main/amqEnterDropD.user.js) từ bản 1.22. Chỉ cần cài script này nếu không dùng Enter DropD; lỡ cài cả hai thì cũng không xung đột
 
 
 ## [AMQ Import/Export custom quiz](https://github.com/speedtest002/amq_script_customed/blob/main/amqImportQuiz.user.js)
