@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Answer Stats (modded)
 // @namespace    https://github.com/kempanator
-// @version      0.57
+// @version      0.59
 // @description  Adds a window to display quiz answer stats
 // @author       kempanator
 // @match        https://*.animemusicquiz.com/*
@@ -111,7 +111,12 @@ function setup() {
     }).bindListener();
     new Listener("player answers", (data) => {
         if (animeListMap.size === 0) {
-            quiz.answerInput.typingInput.autoCompleteController.updateList();
+            // CUSTOM: the client moved autoCompleteController out of typingInput. Copy its list when
+            // it is already loaded, because a new request would then only return the changes.
+            for (const anime of autoCompleteController.list) {
+                animeListMap.set(anime.toLowerCase(), anime);
+            }
+            if (animeListMap.size === 0) quiz.answerInput.updateAutocomplete();
         }
         answers = {};
         for (const item of data.answers) {
@@ -508,6 +513,20 @@ function setup() {
         scrollable: { x: false, y: true }
     });
 
+    // CUSTOM: fill the table right away instead of waiting for the next song
+    const originalDistributionOpen = distributionWindow.open.bind(distributionWindow);
+    distributionWindow.open = function (...args) {
+        originalDistributionOpen(...args);
+        const rows = songHistoryWindow.currentGameTab?.table.rows ?? [];
+        if (rows.length) {
+            displayDistributionResults(
+                rows.map(x => parseFloat(x.songInfo.animeDifficulty) || 0),
+                rows.map(x => x.songInfo.type),
+                answerHistorySettings.roomName
+            );
+        }
+    };
+
     // CUSTOM: Override open method to sync position
     const originalOpen = answerStatsWindow.open.bind(answerStatsWindow);
     answerStatsWindow.open = function() {
@@ -790,16 +809,18 @@ function setup() {
                 .on("click", () => {
                     displayAnswerCompareResults($("#answerCompareSearchInput").val());
                 }))
-            .append($("<label>", { class: "clickAble", style: "margin-left: 10px;", text: "Correct" })
+            .append($("<label>", { class: "clickAble", style: "margin-left: 10px;" })
                 .append($("<input>", { id: "answerCompareHighlightCorrectCheckbox", type: "checkbox" })
                     .on("click", () => {
                         setTimeout(() => { displayAnswerCompareResults($("#answerCompareSearchInput").val()) }, 1);
-                    })))
-            .append($("<label>", { class: "clickAble", style: "margin-left: 10px;", text: "Wrong" })
+                    }))
+                .append("Correct"))
+            .append($("<label>", { class: "clickAble", style: "margin-left: 10px;" })
                 .append($("<input>", { id: "answerCompareHighlightWrongCheckbox", type: "checkbox" })
                     .on("click", () => {
                         setTimeout(() => { displayAnswerCompareResults($("#answerCompareSearchInput").val()) }, 1);
-                    })))
+                    }))
+                .append("Wrong"))
         );
     $answerCompareSearchInput = answerCompareWindow.window.find("#answerCompareSearchInput");
 
@@ -1990,10 +2011,10 @@ function applyStyles() {
             padding: 0 5px;
         }
         #answerCompareWindow .modal-header input[type="checkbox"] {
-            width: 20px;
-            height: 20px;
-            margin-left: 3px;
-            vertical-align: -5px;
+            width: 15px;
+            height: 15px;
+            margin: 0 3px 0 0;
+            vertical-align: -2px;
             cursor: pointer;
         }
         #answerCompareWindow .modal-header i.fa-times:hover {
