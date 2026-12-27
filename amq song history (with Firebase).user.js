@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         amq song history (with Firebase)
 // @namespace    http://tampermonkey.net/
-// @version      2.8
+// @version      2.9
 // @description  Display Song history in the song info box, including the guess rate and time since last time the song played. Synced with Firebase.
 // @author       Minigamer42 (modified by peashooter)
 // @match        https://animemusicquiz.com/*
@@ -132,7 +132,7 @@ popoverStyles.textContent = `
         text-align: left;
         overflow-wrap: anywhere;
     }
-    .shLibraryHistoryBtn {
+    .shHistoryBtn {
         display: flex;
         align-items: center;
         justify-content: center;
@@ -146,7 +146,16 @@ popoverStyles.textContent = `
         opacity: 0.6;
         cursor: pointer;
     }
-    .shLibraryHistoryBtn:hover {
+    .shRow .shHistoryBtn {
+        width: 16px;
+        min-width: 16px;
+        height: 16px;
+        margin: 0 0 0 5px;
+        padding: 0;
+        font-size: 10px;
+        opacity: 0.75;
+    }
+    .shHistoryBtn:hover, .shRow .shHistoryBtn:hover {
         opacity: 1;
     }
     .shDbLog-success {
@@ -705,30 +714,42 @@ async function shShowHistory(annSongId) {
     return shRun(() => shLoadHistory());
 }
 
-// Adds a history button in front of the "+" of every song in the library. The other song entries
-// of the game (New Songs, Recent Wrong, quiz creator) extend this class and get it as well.
-function shAddLibraryButtons() {
-    if (typeof LibrarySongEntry !== 'function') return;
-    const originalSetup = LibrarySongEntry.prototype.setup;
-    LibrarySongEntry.prototype.setup = function (...args) {
-        const result = originalSetup.apply(this, args);
-        try {
-            const { annSongId } = this.annSongEntry;
-            // The game runs setup again on the same row, or on a copy of its HTML without the click handler
-            this.$body.find('.shLibraryHistoryBtn').remove();
-            if (shSavedUrl()) {
-                $('<div class="shLibraryHistoryBtn" title="Show my history of this song"><i class="fa fa-history" aria-hidden="true"></i></div>')
-                    .on('click dblclick', event => {
-                        event.stopPropagation(); // the row itself opens on click
-                        if (event.type === 'click') shShowHistory(annSongId);
-                    })
-                    .prependTo(this.$body.find('.elSongEntryAddCustomListContianer'));
-            }
-        } catch (error) {
-            console.warn('[SongHistory] No history button in the library:', shErrorText(error));
-        }
-        return result;
-    };
+// Puts a history button in front of the "+" of a song row
+function shAddHistoryButton($row, plusSelector, annSongId) {
+    try {
+        // The game can set up the same row again, or a copy of its HTML without the click handler
+        $row.find('.shHistoryBtn').remove();
+        if (!shSavedUrl() || !Number.isInteger(annSongId)) return;
+        $('<div class="shHistoryBtn" title="Show my history of this song"><i class="fa fa-history" aria-hidden="true"></i></div>')
+            .on('click dblclick', event => {
+                event.stopPropagation(); // the row itself reacts to clicks
+                if (event.type === 'click') shShowHistory(annSongId);
+            })
+            .insertBefore($row.find(plusSelector));
+    } catch (error) {
+        console.warn('[SongHistory] Could not add a history button:', shErrorText(error));
+    }
+}
+
+function shAddHistoryButtons() {
+    // Library. New Songs, Recent Wrong and the quiz creator extend this class and get the button as well.
+    if (typeof LibrarySongEntry === 'function') {
+        const originalSetup = LibrarySongEntry.prototype.setup;
+        LibrarySongEntry.prototype.setup = function (...args) {
+            const result = originalSetup.apply(this, args);
+            shAddHistoryButton(this.$body, '.elSongEntryAddCustomListButton', this.annSongEntry?.annSongId);
+            return result;
+        };
+    }
+    // Song History window of the game: current game, last game and past games all add their rows here
+    if (typeof SongHistoryTable === 'function') {
+        const originalAddRow = SongHistoryTable.prototype.addRow;
+        SongHistoryTable.prototype.addRow = function (row, ...args) {
+            const result = originalAddRow.call(this, row, ...args);
+            shAddHistoryButton(row.$body, '.shAddCustomListButton', row.songInfo?.annSongId);
+            return result;
+        };
+    }
 }
 
 // ============ SETUP WINDOW (gear menu -> Song History Database) ============
@@ -1142,7 +1163,7 @@ const shConnectedUrl = shNormalizeUrl(FIREBASE_DATABASE_URL);
 let shConnectedKey = localStorage.getItem(SH_SECRET_KEY);
 
 if (window.quiz) {
-    shAddLibraryButtons();
+    shAddHistoryButtons();
     const loadInterval = setInterval(() => {
         if (!$('#loadingScreen').hasClass('hidden')) return;
         clearInterval(loadInterval);
@@ -1534,7 +1555,7 @@ function setup(database) {
         link: "https://github.com/speedtest002/amq_script_customed/raw/refs/heads/main/amq%20song%20history%20(with%20Firebase).user.js",
         description: `<p>-- Firebase Cloud Mode (v${version}) --<p>
     <p>Display the number of times a song played before and your guess rate on it in the song info window.</p>
-    <p>In the library, the clock button next to the "+" of a song shows all your plays of it.</p>
+    <p>In the library and in the Song History window of the game, the clock button next to the "+" of a song shows all your plays of it.</p>
     <p>Uses per-song queries for minimal bandwidth.</p>
     <p>Setup and display options: gear menu -> Song History Database.</p>
     <p><a href="https://github.com/speedtest002/amq_script_customed/raw/refs/heads/main/amq%20song%20history%20(with%20Firebase).user.js" target="_blank">Click this link</a> to update it.</p>`
