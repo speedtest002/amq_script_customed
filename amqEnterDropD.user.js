@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AMQ Enter DropD
 // @namespace    http://tampermonkey.net/
-// @version      1.22
-// @description  Press Enter or Tab in the quiz or AMQdle answer input to send the first matching suggestion, or the highlighted dropdown item. Tab never moves focus out of the input. The dot shows whether the last server-confirmed quiz answer is a known anime title; hover it to see the answers sent this song with their server answer times. Toggle with [ALT+Q]. Also makes the answer dropdown update instantly while typing and keeps it open after picking a suggestion.
+// @version      1.23.1
+// @description  Press Enter or Tab in the quiz or AMQdle answer input to send the first matching suggestion, or the highlighted dropdown item. Tab never moves focus out of the input. The dot shows whether the last server-confirmed quiz answer is a known anime title; hover it to see the answers sent this song with their server answer times. Toggle with [ALT+Q]. Also makes the answer dropdown update instantly while typing and keeps it open after picking a suggestion. The clock button in Song History shows every answer sent for a song.
 // @author       Einlar https://github.com/Einlar/AMQScripts/raw/main/amqEnterDropD.user.js
 // @match        https://animemusicquiz.com/*
 // @match        https://*.animemusicquiz.com/*
@@ -17,6 +17,8 @@
  *   answer input and the AMQdle answer input.
  * - Tab submits like Enter and never moves focus out of the answer input.
  * - Toggle dot button with an answer history popover (quiz only).
+ * - Clock button on every Song History row that opens the answers sent for that
+ *   song. Kept in memory only, so a page reload clears it.
  * - Apostrophe-aware suggestion matching that mirrors the native dropdown.
  * - Instant dropdown: replaces the client's timer-based search with one
  *   synchronous lookup in a presorted list, and removes the open/close animation.
@@ -698,17 +700,287 @@
     return true;
   };
 
-  // Patch before the client builds its dropdowns, without waiting for the
-  // loading screen.
-  const patchDropdowns = () => {
-    const keepOpenReady = patchKeepOpen();
-    const speedReady = patchDropdownSpeed();
-    return keepOpenReady && speedReady;
+  // quizId -> Map(songNumber -> { songNumber, songInfo, answers })
+  const answerHistory = new Map();
+  let answerHistoryWindow = null;
+
+  const recordAnswers = ({ songNumber, songInfo, correctGuess }, quizId) => {
+    const correctTitles = new Set(
+      [
+        songInfo.animeNames?.romaji,
+        songInfo.animeNames?.english,
+        ...(songInfo.altAnimeNames || []),
+        ...(songInfo.altAnimeNamesAnswers || []),
+      ].map(normalizeAnswer)
+    );
+    const answers = sentAnswersThisSong.map(({ answer, responseTime }) => ({
+      answer,
+      responseTime,
+      correct: correctTitles.has(normalizeAnswer(answer)),
+    }));
+
+    // The server judges the last answer, except where the result can come
+    // from another player.
+    if (answers.length > 0 && !quiz.teamMode && quiz.gameMode !== "Nexus") {
+      answers[answers.length - 1].correct = Boolean(correctGuess);
+    }
+
+    if (!answerHistory.has(quizId)) answerHistory.set(quizId, new Map());
+    answerHistory
+      .get(quizId)
+      .set(songNumber, { songNumber, songInfo, answers });
   };
 
-  if (!patchDropdowns()) {
+  const createAnswerHistoryWindow = () => {
+    const $style = $("<style>", { id: "enterdropd-history-style" }).text(`
+      .shRow .enterdropd-history-button {
+        flex: none;
+        margin-left: 5px;
+        min-width: 0;
+        font-size: 16px;
+        line-height: 16px;
+        opacity: 0.75;
+      }
+      .shRow .enterdropd-history-button:hover { opacity: 1; }
+      #enterdropd-history {
+        top: 0;
+        left: 0;
+        width: 400px;
+        z-index: 501;
+      }
+      #enterdropd-history .floatingWindowContent {
+        height: calc(100% - 37px);
+        padding: 8px 15px 15px;
+        display: flex;
+        flex-direction: column;
+      }
+      .enterdropd-history-nav {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 16px;
+      }
+      .enterdropd-history-nav > .clickAble { padding: 0 12px; font-size: 22px; line-height: 1; }
+      .enterdropd-history-info { text-align: center; overflow-wrap: anywhere; }
+      .enterdropd-history-anime { font-size: 18px; font-weight: bold; }
+      .enterdropd-history-answers {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px solid #6d6d6d;
+      }
+      .enterdropd-history-answer {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 2px 5px;
+        overflow-wrap: anywhere;
+      }
+      .enterdropd-history-answer.correct { color: #5cb85c; font-weight: bold; }
+      .enterdropd-history-time { white-space: nowrap; opacity: 0.75; }
+      .enterdropd-history-empty { text-align: center; opacity: 0.7; }
+    `);
+    $("head").append($style);
+
+    const $window = $(`
+      <div class="floatingWindow hide" id="enterdropd-history">
+        <div class="floatingWindowInner">
+          <div class="floatingWindowHeader">
+            <h4 class="floatingWindowTitle">Answer History</h4>
+            <button type="button" class="close"><span>×</span></button>
+          </div>
+          <div class="floatingWindowContent">
+            <div class="enterdropd-history-nav">
+              <div class="clickAble enterdropd-history-previous" title="Previous song"><i class="fa fa-angle-left" aria-hidden="true"></i></div>
+              <div class="enterdropd-history-number"></div>
+              <div class="clickAble enterdropd-history-next" title="Next song"><i class="fa fa-angle-right" aria-hidden="true"></i></div>
+            </div>
+            <div class="enterdropd-history-info">
+              <div class="enterdropd-history-anime"></div>
+              <div class="enterdropd-history-song"></div>
+            </div>
+            <div class="enterdropd-history-answers"></div>
+          </div>
+        </div>
+      </div>
+    `).insertAfter("#songHistoryWindow");
+
+    const dragWindow = new DragWindowPercistence(
+      $window,
+      $window.find(".floatingWindowHeader"),
+      "enterDropDHistory"
+    );
+    const $previous = $window.find(".enterdropd-history-previous");
+    const $next = $window.find(".enterdropd-history-next");
+    const $answers = $window.find(".enterdropd-history-answers");
+
+    let current = null;
+
+    // The song before or after the open one, within the same game.
+    const getNeighbour = (offset) => {
+      const songs = [...answerHistory.get(current.quizId).values()].sort(
+        (a, b) => a.songNumber - b.songNumber
+      );
+      const index = songs.findIndex(
+        (song) => song.songNumber === current.songNumber
+      );
+      return songs[index + offset] || null;
+    };
+
+    const updateNavigation = () => {
+      if (!current) return;
+      $previous.toggleClass("disabled", !getNeighbour(-1));
+      $next.toggleClass("disabled", !getNeighbour(1));
+    };
+
+    const display = (quizId, songNumber) => {
+      current = { quizId, songNumber };
+      const { songInfo, answers } = answerHistory.get(quizId).get(songNumber);
+      const { romaji, english } = songInfo.animeNames;
+      const useRomaji = songHistoryWindow.optionTab?.useRomanjiNames;
+
+      $window.find(".enterdropd-history-number").text(`Song ${songNumber}`);
+      $window
+        .find(".enterdropd-history-anime")
+        .text((useRomaji ? romaji : english) || romaji || english);
+      $window
+        .find(".enterdropd-history-song")
+        .text(`${songInfo.songName} – ${songInfo.artist}`);
+
+      $answers.empty();
+      if (answers.length === 0) {
+        $answers.append(
+          $("<div>", { class: "enterdropd-history-empty" }).text(
+            "No answers sent"
+          )
+        );
+      }
+      for (const { answer, responseTime, correct } of answers) {
+        $("<div>", { class: "enterdropd-history-answer" })
+          .toggleClass("correct", correct)
+          .append(
+            $("<span>").text(answer),
+            $("<span>", { class: "enterdropd-history-time" }).text(
+              Number.isFinite(responseTime) ? `${responseTime}ms` : ""
+            )
+          )
+          .appendTo($answers);
+      }
+      $answers.scrollTop(0);
+      updateNavigation();
+    };
+
+    const move = (offset) => {
+      const song = current && getNeighbour(offset);
+      if (song) display(current.quizId, song.songNumber);
+    };
+    $previous.on("click", () => move(-1));
+    $next.on("click", () => move(1));
+
+    return {
+      updateNavigation,
+      toggle: (quizId, songNumber) => {
+        const isOpenSong =
+          dragWindow.displayed &&
+          current.quizId === quizId &&
+          current.songNumber === songNumber;
+        if (isOpenSong) {
+          dragWindow.hide();
+          return;
+        }
+        display(quizId, songNumber);
+        if (!dragWindow.displayed) dragWindow.show();
+      },
+    };
+  };
+
+  const patchSongHistory = () => {
+    if (
+      typeof SongHistoryWindow !== "function" ||
+      typeof SongHistoryGameTab !== "function" ||
+      typeof SongHistoryGameEntry !== "function" ||
+      typeof DragWindowPercistence !== "function" ||
+      typeof songHistoryWindow === "undefined"
+    ) {
+      return false;
+    }
+    if (answerHistoryWindow) return true;
+    try {
+      answerHistoryWindow = createAnswerHistoryWindow();
+    } catch (error) {
+      // Only this feature depends on it, so leave Song History untouched.
+      console.error("[EnterDropD] Could not add the answer history", error);
+      return true;
+    }
+
+    // Set while the client adds a song, so the rows it creates in Current Game
+    // and Past Games know which record they belong to.
+    let addingSong = null;
+
+    const addHistoryButton = (row) => {
+      if (!addingSong) return;
+      const { quizId, songNumber } = addingSong;
+      $("<div>", {
+        class: "enterdropd-history-button clickAble",
+        title: "Answer history",
+      })
+        .append('<i class="fa fa-clock-o" aria-hidden="true"></i>')
+        .on("click", (event) => {
+          // A click on the row itself opens the Song Info window.
+          event.stopPropagation();
+          answerHistoryWindow.toggle(quizId, songNumber);
+        })
+        .insertAfter(row.$body.find(".shAddCustomListButton"));
+    };
+
+    const nativeAddNewSong = SongHistoryWindow.prototype.addNewSong;
+    SongHistoryWindow.prototype.addNewSong = function (info, quizDescription) {
+      try {
+        // Rejoining a quiz adds its earlier songs again without a description.
+        const quizId = (quizDescription || quiz.quizDescription)?.quizId;
+        if (quizDescription && quizId != null && !quiz.isSpectator) {
+          recordAnswers(info, quizId);
+          answerHistoryWindow.updateNavigation();
+        }
+        if (answerHistory.get(quizId)?.has(info.songNumber)) {
+          addingSong = { quizId, songNumber: info.songNumber };
+        }
+      } catch (error) {
+        console.error("[EnterDropD] Could not record the answers", error);
+      }
+
+      try {
+        return nativeAddNewSong.apply(this, arguments);
+      } finally {
+        addingSong = null;
+      }
+    };
+
+    const nativeAddSongRow = SongHistoryGameTab.prototype.addSongRow;
+    SongHistoryGameTab.prototype.addSongRow = function (row) {
+      addHistoryButton(row);
+      return nativeAddSongRow.apply(this, arguments);
+    };
+
+    const nativeAddSong = SongHistoryGameEntry.prototype.addSong;
+    SongHistoryGameEntry.prototype.addSong = function (row) {
+      addHistoryButton(row);
+      return nativeAddSong.apply(this, arguments);
+    };
+
+    return true;
+  };
+
+  // Patch before the client builds its dropdowns, without waiting for the
+  // loading screen.
+  const patchClient = () =>
+    [patchKeepOpen(), patchDropdownSpeed(), patchSongHistory()].every(Boolean);
+
+  if (!patchClient()) {
     const patchInterval = setInterval(() => {
-      if (patchDropdowns()) clearInterval(patchInterval);
+      if (patchClient()) clearInterval(patchInterval);
     }, 250);
   }
 
