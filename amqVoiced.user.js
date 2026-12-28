@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         amqVoiced
 // @namespace    http://tampermonkey.net/
-// @version      1.0.1
-// @description  Shows which wrong guesses are "voiced": the guessed anime has a song by the artist of the current song
+// @version      1.1.0
+// @description  Shows which wrong guesses are "voiced": the guessed anime has a song by the artist or composer of the current song
 // @author       peashooter
 // @match        https://animemusicquiz.com/*
 // @grant        none
@@ -91,12 +91,13 @@ function getSingers(index, artist) {
     return singers;
 }
 
-function getCurrentArtist(songInfo) {
-    const cached = libraryCacheHandler.getCachedAnnSongEntry(songInfo.annSongId)?.songEntry?.artist;
-    if (cached) return cached;
+// Singer map of the artist or composer of the current song, empty when unknown. info is the credit sent by the server.
+function getCurrentCredit(index, cached, info) {
     // A new song can be missing in the cached library while its artist is known
-    const { artistId, groupId } = songInfo.artistInfo ?? {};
-    return libraryCacheHandler.artistEntries[artistId] ?? libraryCacheHandler.groupEntries[groupId] ?? null;
+    const entry = cached
+        ?? libraryCacheHandler.artistEntries[info?.artistId]
+        ?? libraryCacheHandler.groupEntries[info?.groupId];
+    return entry ? getSingers(index, entry) : new Map();
 }
 
 // ============ MATCHING ============
@@ -161,28 +162,43 @@ function getSharedNames(index, current, others) {
     return [...names.values()];
 }
 
-// Returns { singers: [name], songs: [{ type, name, artist }] }, or null when the guess is not voiced
-function findVoiced(index, currentSingers, answer) {
+// Compares artist with artist and composer with composer. Returns null when nothing matches, otherwise
+// { singers: [name], composers: [name], songs: [{ type, name, artist, voiced, composed }] }
+function findMatch(index, current, answer) {
     const animeSet = index.animeByName.get(answer);
     if (!animeSet) return null;
-    const others = new Set();
+    const singers = new Set();
+    const composers = new Set();
     const songs = new Map(); // by type, name and artist, because anime with the same name can share songs
+    const collect = (currentCredit, entry, matches) => {
+        if (!entry || !currentCredit.size) return false;
+        const credit = getSingers(index, entry);
+        if (![...credit.keys()].some(identity => currentCredit.has(identity))) return false;
+        matches.add(credit);
+        return true;
+    };
     for (const anime of animeSet) {
         for (const { type, number, songEntry } of anime.allSongEtnries) { // sic, typo of the game
-            if (!songEntry?.artist) continue;
-            const singers = getSingers(index, songEntry.artist);
-            if (![...singers.keys()].some(identity => currentSingers.has(identity))) continue;
-            others.add(singers);
+            const voiced = collect(current.singers, songEntry?.artist, singers);
+            const composed = collect(current.composers, songEntry?.composer, composers);
+            if (!voiced && !composed) continue;
             const song = {
                 type: (SONG_TYPES[type] ?? '') + (number || ''),
                 name: songEntry.name,
-                artist: songEntry.artist.name
+                artist: songEntry.artist?.name ?? ''
             };
-            songs.set(JSON.stringify(song), song);
+            const key = JSON.stringify(song);
+            const known = songs.get(key);
+            songs.set(key, { ...song, voiced: voiced || !!known?.voiced, composed: composed || !!known?.composed });
         }
     }
     if (!songs.size) return null;
-    return { singers: getSharedNames(index, currentSingers, [...others]), songs: [...songs.values()] };
+    return {
+        singers: getSharedNames(index, current.singers, [...singers]),
+        composers: getSharedNames(index, current.composers, [...composers]),
+        // Composers can have many songs in one anime, which must not push the voiced ones out of the popover
+        songs: [...songs.values()].sort((a, b) => b.voiced - a.voiced)
+    };
 }
 
 // ============ DISPLAY ============
@@ -196,31 +212,54 @@ function clearTags() {
     tags = [];
 }
 
-function createPopoverContent({ singers, songs }) {
+const createIcon = role => $(`<i class="fa ${role === 'voiced' ? 'fa-microphone' : 'fa-music'} ${role}" aria-hidden="true"></i>`);
+
+function createPopoverContent({ singers, composers, songs }) {
     const $content = $('<div class="voicedPopover"></div>');
-    $('<b></b>').text(singers.join(', ')).appendTo($content);
-    for (const { type, name, artist } of songs.slice(0, MAX_POPOVER_SONGS)) {
+    const addHeading = (role, names) => {
+        if (!names.length) return;
+        $('<div class="voicedHeading"></div>')
+            .append(createIcon(role), $('<span></span>').text(names.join(', ')))
+            .appendTo($content);
+    };
+    addHeading('voiced', singers);
+    addHeading('composed', composers);
+
+    const $songs = $('<div class="voicedSongs"></div>').appendTo($content);
+    for (const { type, name, artist, voiced, composed } of songs.slice(0, MAX_POPOVER_SONGS)) {
+        const $song = $('<div></div>').append($('<div></div>').text(name));
         // The heading already says it when it is the only name
-        const credit = singers.length === 1 && singers[0] === artist ? '' : ` (${artist})`;
-        $('<div></div>').text(`${type} – ${name}${credit}`).appendTo($content);
+        if (artist && !(voiced && singers.length === 1 && singers[0] === artist)) {
+            $('<small></small>').text(artist).appendTo($song);
+        }
+        const $roles = $('<span class="voicedRoles"></span>');
+        // With a single heading every song has the same role
+        if (singers.length && composers.length) {
+            if (voiced) $roles.append(createIcon('voiced'));
+            if (composed) $roles.append(createIcon('composed'));
+        }
+        $songs.append($('<span class="voicedType"></span>').text(type), $song, $roles);
     }
     if (songs.length > MAX_POPOVER_SONGS) {
-        $('<div></div>').text(`+${songs.length - MAX_POPOVER_SONGS} more`).appendTo($content);
+        $('<div class="voicedMore"></div>').text(`+${songs.length - MAX_POPOVER_SONGS} more`).appendTo($content);
     }
     return $content;
 }
 
-function showTag(player, voiced) {
-    const [first, ...others] = voiced.singers;
-    const $tag = $('<div class="voicedTag"><i class="fa fa-microphone" aria-hidden="true"></i><span></span></div>');
-    $tag.find('span').text(first);
+function showTag(player, match) {
+    const { singers, composers } = match;
+    // The artist matters more, so the composer is only an icon when both match
+    const role = singers.length ? 'voiced' : 'composed';
+    const [first, ...others] = singers.length ? singers : composers;
+    const $tag = $('<div class="voicedTag"></div>').addClass(role).append(createIcon(role), $('<span></span>').text(first));
     if (others.length) $('<b></b>').text(`+${others.length}`).appendTo($tag);
+    if (singers.length && composers.length) $tag.append(createIcon('composed'));
     $tag.popover({
         trigger: 'hover',
         placement: 'bottom',
         html: true,
         animation: false,
-        content: () => createPopoverContent(voiced),
+        content: () => createPopoverContent(match),
         container: '#quizPage'
     });
     // Next to the answer box instead of inside it, which would open the popover of the box as well
@@ -244,7 +283,6 @@ $('<style></style>').text(`
     z-index: 6;
     font-size: 12px;
     line-height: 18px;
-    color: #ffd76e;
     background-color: #1a1a1ae6;
     box-shadow: 0 2px 5px rgba(0, 0, 0, 0.8);
     cursor: default;
@@ -258,8 +296,67 @@ $('<style></style>').text(`
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.voicedTag.voiced,
+.voicedTag .voiced,
+.voicedPopover .voiced {
+    color: #ffd76e;
+}
+.voicedTag.composed,
+.voicedTag .composed,
+.voicedPopover .composed {
+    color: #8fd0ff;
+}
+.voicedPopover {
+    min-width: 180px;
+    text-align: left;
+    font-size: 13px;
+    line-height: 1.35;
+}
 #quizPage > .popover > .popover-content > .voicedPopover {
     padding: 8px 12px;
+}
+.voicedHeading {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-weight: bold;
+}
+.voicedHeading > i {
+    width: 14px;
+    text-align: center;
+}
+.voicedSongs {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    gap: 5px 8px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.2);
+}
+.voicedSongs > * {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.voicedType {
+    font-weight: bold;
+    opacity: 0.65;
+}
+.voicedSongs small {
+    display: block;
+    font-size: 11px;
+    opacity: 0.65;
+}
+.voicedRoles {
+    display: flex;
+    gap: 5px;
+    padding-top: 2px;
+    font-size: 11px;
+}
+.voicedMore {
+    margin-top: 5px;
+    font-size: 11px;
+    text-align: center;
+    opacity: 0.65;
 }
 `).appendTo('head');
 
@@ -274,18 +371,22 @@ new Listener('player answers', data => {
 new Listener('answer results', data => {
     clearTags();
     const index = getIndex();
-    const artist = index && getCurrentArtist(data.songInfo);
-    if (!artist) return;
+    if (!index) return;
 
-    const currentSingers = getSingers(index, artist);
+    const { annSongId, artistInfo, composerInfo } = data.songInfo;
+    const cachedSong = libraryCacheHandler.getCachedAnnSongEntry(annSongId)?.songEntry;
+    const current = {
+        singers: getCurrentCredit(index, cachedSong?.artist, artistInfo),
+        composers: getCurrentCredit(index, cachedSong?.composer, composerInfo)
+    };
     const results = new Map(); // many players give the same answer
     for (const { gamePlayerId, correct } of data.players) {
         const answer = answers.get(gamePlayerId)?.trim().toLowerCase();
         const player = quiz.players?.[gamePlayerId];
         if (correct || !answer || !player) continue;
-        if (!results.has(answer)) results.set(answer, findVoiced(index, currentSingers, answer));
-        const voiced = results.get(answer);
-        if (voiced) showTag(player, voiced);
+        if (!results.has(answer)) results.set(answer, findMatch(index, current, answer));
+        const match = results.get(answer);
+        if (match) showTag(player, match);
     }
 }).bindListener();
 
@@ -306,8 +407,8 @@ AMQ_addScriptData({
     version: GM_info.script.version,
     link: 'https://github.com/speedtest002/amq_script_customed/raw/refs/heads/main/amqVoiced.user.js',
     description: `
-        <p>During the answer phase, marks wrong guesses of anime that have a song by the artist of the current song</p>
-        <p>The tag below the answer shows the shared artist or group. Hover over it to see the songs</p>
+        <p>During the answer phase, marks wrong guesses of anime that have a song by the artist or composer of the current song</p>
+        <p>The tag below the answer shows the shared artist or group (microphone) or composer (note). Hover over it to see the songs</p>
     `
 });
 })();
